@@ -28,6 +28,8 @@ if [ "${1:-}" = "--venv-on-work" ]; then
 fi
 GRAFT_COMMIT=6da923dc462342cc55347d8a84c23f5407da4096   # GRAFT main as of 2026-11-04
 export UV_PROJECT_ENVIRONMENT="$VENV"
+mkdir -p "$HOME/work/.cache/$USER/tmp"
+export TMPDIR="$HOME/work/.cache/$USER/tmp"     # keep temp files off the nearly-full root disk
 export PATH="$HOME/.local/bin:$PATH"
 export HF_HUB_CACHE=/workspace/huggingface/hub
 

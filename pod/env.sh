@@ -27,6 +27,18 @@ export HF_HUB_CACHE=/workspace/huggingface/hub
 export HF_DATASETS_CACHE=/workspace/huggingface/datasets
 export HF_XET_CACHE=/workspace/huggingface/xet
 
+# The root disk is nearly full, so compile/JIT caches and temp files go to ~/work too.
+# (HF token stays in ~/.cache/huggingface, which is private; ~/work is readable by everyone.)
+export GRAFT_CACHE="$HOME/work/.cache/$USER"
+mkdir -p "$GRAFT_CACHE/tmp"
+export TMPDIR="$GRAFT_CACHE/tmp"
+export VLLM_RPC_BASE_PATH=/tmp      # vLLM unix sockets need a local disk (tiny files)
+export TRITON_CACHE_DIR="$GRAFT_CACHE/triton"
+export TORCHINDUCTOR_CACHE_DIR="$GRAFT_CACHE/torchinductor"
+export VLLM_CACHE_ROOT="$GRAFT_CACHE/vllm"
+export FLASHINFER_WORKSPACE_BASE="$GRAFT_CACHE"
+export CUDA_CACHE_PATH="$GRAFT_CACHE/nv"
+
 export WANDB_MODE=disabled                               # flip on later if you want W&B
 
 if [ -f "$VENV/bin/activate" ]; then
