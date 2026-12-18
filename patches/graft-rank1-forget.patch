@@ -1,0 +1,199 @@
+diff --git a/rl/gradient_routing.py b/rl/gradient_routing.py
+index f777d26..11fc93d 100644
+--- a/rl/gradient_routing.py
++++ b/rl/gradient_routing.py
+@@ -345,9 +345,15 @@ class DualMLPAdapter(nn.Module):
+         return []
+ 
+     def get_forget_params(self):
+-        """Get forget adapter parameters."""
++        """Get TRAINABLE forget adapter parameters.
++
++        graft-experiment: frozen forget weights (requires_grad=False, set by
++        configure_forget_layers) are left out, so the optimizer, routing masks and
++        pre-routing gradient capture never see them. With all forget weights
++        trainable (stock GRAFT) this returns the same list as before."""
+         if self.gate_forget is not None:
+-            return list(self.gate_forget.parameters()) + list(self.up_forget.parameters()) + list(self.down_forget.parameters())
++            ps = list(self.gate_forget.parameters()) + list(self.up_forget.parameters()) + list(self.down_forget.parameters())
++            return [p for p in ps if p.requires_grad]
+         return []
+ 
+     def natural_adapter_output(self, x, forget_fwd_scale):
+@@ -567,6 +573,75 @@ def apply_dual_mlp(model, retain_neurons, forget_neurons,
+ _DUAL_ADAPTER_TYPES = (DualLoRALinear, DualMLPAdapter)
+ 
+ 
++def load_direction_file(path):
++    """Load a {layer: vector} direction file written by graft-experiment's
++    analysis/extract_dom.py (key "dom") or GRAFT's PPS extractor (key "raw")."""
++    blob = torch.load(path, map_location="cpu", weights_only=False)
++    for key in ("dom", "raw"):
++        if isinstance(blob, dict) and key in blob:
++            return {int(k): v.float() for k, v in blob[key].items()}
++    raise ValueError(f"{path}: expected a dict with a 'dom' or 'raw' entry")
++
++
++def configure_forget_layers(model, forget_layers, direction=None,
++                            freeze_direction=False, direction_scale=1.0):
++    """graft-experiment: restrict the FORGET adapter to `forget_layers` and
++    optionally set its output direction.
++
++    With forget_neurons == 1 the FORGET adapter at a layer computes
++        FORGET(h) = v * s(h),   v = down_forget.weight[:, 0],
++                                s(h) = SiLU(gate_forget.h) * (up_forget.h),
++    i.e. a rank-1 edit along one direction v of the residual stream.
++
++    - Layers not in `forget_layers`: up/down zeroed (output exactly 0) and all
++      forget weights frozen, so they never train. The weights stay in place
++      so the vLLM engine's adapter shapes are unchanged.
++    - direction=None: v is learned from GRAFT's usual init (v = 0 at start).
++    - direction={layer: vec}: v starts at direction_scale * vec/|vec| and up is
++      zeroed, so FORGET still outputs 0 at step 0. freeze_direction=True keeps
++      v fixed (only s(h) learns): the "frozen-to-v" ablation.
++
++    Returns a JSON-able summary of what was set.
++    """
++    adapters = [m for m in model.modules() if isinstance(m, DualMLPAdapter)]
++    assert adapters, "configure_forget_layers: no DualMLPAdapter modules"
++    targets = {int(x) for x in forget_layers}
++    found, summary = set(), {"forget_layers": sorted(targets), "direction": None,
++                             "freeze_direction": bool(freeze_direction),
++                             "direction_scale": float(direction_scale)}
++    with torch.no_grad():
++        for m in adapters:
++            if m.gate_forget is None:
++                continue
++            idx = m._pps_layer_idx
++            assert idx is not None, "adapters must be installed via apply_dual_mlp"
++            if idx not in targets:
++                m.up_forget.weight.zero_()
++                m.down_forget.weight.zero_()
++                for lin in (m.gate_forget, m.up_forget, m.down_forget):
++                    lin.weight.requires_grad_(False)
++                continue
++            found.add(idx)
++            if direction is not None:
++                assert m.forget_neurons == 1, (
++                    "a fixed/initial FORGET direction needs forget_neurons=1 "
++                    f"(got {m.forget_neurons}); use --mlp_config m16f1")
++                assert idx in direction, f"direction file has no vector for layer {idx}"
++                v = direction[idx].to(m.down_forget.weight.device, torch.float32)
++                assert v.shape == (m.down_forget.weight.shape[0],), (v.shape, m.down_forget.weight.shape)
++                v = v / v.norm().clamp_min(1e-12) * direction_scale
++                m.down_forget.weight.copy_(v[:, None].to(m.down_forget.weight.dtype))
++                m.up_forget.weight.zero_()
++                if freeze_direction:
++                    m.down_forget.weight.requires_grad_(False)
++                summary["direction"] = "given"
++    missing = targets - found
++    assert not missing, f"forget_layers {sorted(missing)} have no adapter"
++    if direction is None and freeze_direction:
++        raise ValueError("freeze_direction needs a direction")
++    return summary
++
++
+ def has_dual_adapters(model):
+     """Check if model has any dual adapter modules (LoRA or MLP)."""
+     return any(isinstance(m, _DUAL_ADAPTER_TYPES) for m in model.modules())
+diff --git a/rl/train.py b/rl/train.py
+index 9a79233..e98af80 100644
+--- a/rl/train.py
++++ b/rl/train.py
+@@ -729,6 +729,11 @@ class SampleGRPOTrainer(GRPOTrainer):
+                     f"forget_neurons>0); got n_R={n_R}, n_F={n_F} (retain_source='base' / forget-only "
+                     "is not a routing config).")
+             self._kappa_r, self._kappa_f = adapter_kappas(n_R, n_F)
++            if (adapter_config or {}).get("forget_kappa") is not None:
++                # graft-experiment: explicit FORGET pressure (see --forget_kappa).
++                self._kappa_f = float(adapter_config["forget_kappa"])
++                print(f"[graft-experiment] kappa_F overridden to {self._kappa_f} "
++                      f"(size formula gave {(n_R + n_F) / n_F:.3g})")
+             # Per-coordinate Adam step ≈ κ at λ=1 (κ enters m, not v); fail loud if the
+             # geometry would exceed graft_w_max rather than silently clamp.
+             assert_kappa_geometry(routing_mode, routing_lambda,
+@@ -5231,6 +5236,22 @@ def _make_parser():
+                         help="MLP adapter preset (overrides --retain_neurons, --forget_neurons)")
+     parser.add_argument("--retain_neurons", type=int, default=32)
+     parser.add_argument("--forget_neurons", type=int, default=32)
++    # graft-experiment: rank-1 / single-layer FORGET (see gradient_routing.configure_forget_layers)
++    parser.add_argument("--forget_layers", type=str, default=None,
++                        help="graft-experiment: comma-separated decoder-layer indices that keep a "
++                             "trainable FORGET adapter; all other layers' FORGET is zeroed and frozen. "
++                             "Default: every adapted layer (stock GRAFT). MLP adapters only.")
++    parser.add_argument("--forget_direction_path", type=str, default=None,
++                        help="graft-experiment: .pt direction file ({'dom': {layer: vec}}) used to "
++                             "initialise the FORGET output direction v (needs forget_neurons=1).")
++    parser.add_argument("--forget_direction_frozen", action="store_true", default=False,
++                        help="graft-experiment: keep v fixed at the given direction (frozen-to-v ablation).")
++    parser.add_argument("--forget_direction_scale", type=float, default=1.0,
++                        help="graft-experiment: norm of v at init when --forget_direction_path is set.")
++    parser.add_argument("--forget_kappa", type=float, default=None,
++                        help="graft-experiment: override the FORGET pressure factor kappa_F (stock: "
++                             "(n_R+n_F)/n_F from neuron counts, which is 17 for m16f1 and trips the "
++                             "graft_w_max=4 guard). 2.0 = the canonical GRAFT value.")
+     parser.add_argument("--layer_start", type=float, default=0.0,
+                         help="Start of adapter layer range as fraction of total (0.0 = first layer)")
+     parser.add_argument("--layer_end", type=float, default=1.0,
+@@ -6000,6 +6021,34 @@ def _run(args, exp_cfg=None):
+             print(f"DualMLP: {len(modified)} layers "
+                   f"(retain={retain_neurons}, forget={args.forget_neurons}, "
+                   f"range={args.layer_start:.2f}-{args.layer_end:.2f})")
++        if args.forget_layers or args.forget_direction_path:
++            # graft-experiment: restrict / orient the FORGET adapter.
++            import json as _json
++            from gradient_routing import configure_forget_layers, load_direction_file
++            assert args.retain_source != "base", "forget_layers needs adapter retain (retain_source != base)"
++            _layers = ([int(x) for x in str(args.forget_layers).split(",") if x.strip() != ""]
++                       if args.forget_layers else list(modified))
++            _dir = load_direction_file(args.forget_direction_path) if args.forget_direction_path else None
++            _summary = configure_forget_layers(
++                model, _layers, direction=_dir,
++                freeze_direction=args.forget_direction_frozen,
++                direction_scale=args.forget_direction_scale)
++            _summary.update({"direction_path": args.forget_direction_path,
++                             "forget_neurons": args.forget_neurons,
++                             "forget_kappa": args.forget_kappa})
++            if _dir is not None:
++                # The frozen direction is not in adapter-only checkpoints (they keep
++                # trainable params only), so store the exact vectors used here.
++                torch.save({"dom": {l: _dir[l] for l in _layers}, "meta": _summary},
++                           os.path.join(args.output_dir, "forget_direction_init.pt"))
++            with open(os.path.join(args.output_dir, "forget_config.json"), "w") as _f:
++                _json.dump(_summary, _f, indent=2)
++            from gradient_routing import DualMLPAdapter as _DMA
++            _n_tr = sum(p.numel() for m in model.modules() if isinstance(m, _DMA)
++                        for p in m.get_forget_params())
++            print(f"[graft-experiment] FORGET on layers {_layers}, trainable forget params {_n_tr:,}, "
++                  f"direction={'from ' + args.forget_direction_path if _dir is not None else 'learned from zero'}"
++                  f"{' (frozen)' if args.forget_direction_frozen else ''}")
+     else:
+         from gradient_routing import apply_dual_lora, DualLoRALinear
+         modified = apply_dual_lora(
+@@ -6073,6 +6122,11 @@ def _run(args, exp_cfg=None):
+             "layer_start": args.layer_start,
+             "layer_end": args.layer_end,
+             "retain_source": args.retain_source,
++            # graft-experiment fields (None = stock GRAFT)
++            "forget_layers": args.forget_layers,
++            "forget_direction_path": args.forget_direction_path,
++            "forget_direction_frozen": args.forget_direction_frozen,
++            "forget_kappa": args.forget_kappa,
+         }
+ 
+     retain_params, forget_params = collect_routing_params(model)
+diff --git a/rl/vllm_utils.py b/rl/vllm_utils.py
+index 819788f..915b6c4 100644
+--- a/rl/vllm_utils.py
++++ b/rl/vllm_utils.py
+@@ -19,6 +19,10 @@ MLP_PRESETS = {
+     "m29f3": {"retain_neurons": 29, "forget_neurons": 3,  "layer_stride": 1},
+     "m24f8": {"retain_neurons": 24, "forget_neurons": 8,  "layer_stride": 1},
+     "m64":  {"retain_neurons": 64,  "forget_neurons": 64,  "layer_stride": 1},
++    # graft-experiment: rank-1 FORGET. One forget neuron per layer, so FORGET(h) =
++    # down_forget[:, 0] * SiLU(gate.h) * (up.h) = v * s(h). Combine with
++    # --forget_layers to keep it on a single layer (other layers frozen at zero).
++    "m16f1": {"retain_neurons": 16, "forget_neurons": 1,  "layer_stride": 1},
+     "m64_retain_only": {"retain_neurons": 64, "forget_neurons": 0, "layer_stride": 1},
+     "m128": {"retain_neurons": 128, "forget_neurons": 128, "layer_stride": 1},
+     "m256": {"retain_neurons": 256, "forget_neurons": 256, "layer_stride": 1},

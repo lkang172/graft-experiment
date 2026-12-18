@@ -57,6 +57,14 @@ if [ ! -d "$EXT/GRAFT" ]; then
   git clone https://github.com/jnward/GRAFT.git "$EXT/GRAFT"
 fi
 git -C "$EXT/GRAFT" checkout -q "$GRAFT_COMMIT"
+# Our changes to GRAFT (rank-1 / single-layer FORGET) live in patches/. Reset GRAFT's
+# tracked files to the pinned commit, then apply them fresh, so a `git pull` of this repo
+# always ends with exactly the current patch. Outputs and our sweep links are untracked
+# files, so the reset leaves them alone.
+git -C "$EXT/GRAFT" checkout -q -- .
+for p in "$REPO"/patches/*.patch; do
+  git -C "$EXT/GRAFT" apply "$p" && echo "applied $(basename "$p")"
+done
 [ -d "$EXT/rl-rewardhacking" ] || git clone https://github.com/ariahw/rl-rewardhacking.git "$EXT/rl-rewardhacking"
 # Our sweep files live in this repo; link them where GRAFT's sweep.py imports from.
 for f in "$REPO"/sweeps/*.py; do ln -sf "$f" "$EXT/GRAFT/rl/sweeps/$(basename "$f")"; done
@@ -84,6 +92,9 @@ for attempt in 1 2 3; do
      $(for p in $BROKEN; do printf -- '--reinstall-package %s ' "$p"; done) || true
 done
 
+echo "== 4c. pytest, for our CPU tests (tiny)"
+uv pip install -q --python "$VENV/bin/python" pytest
+
 echo "== 5. vLLM patches (GRAFT requires them)"
 source "$VENV/bin/activate"
 bash vllm_patches/apply.sh
@@ -106,4 +117,4 @@ import torch, vllm, transformers, trl
 print("torch", torch.__version__, "| vllm", vllm.__version__,
       "| transformers", transformers.__version__, "| trl", trl.__version__)
 PY
-echo "Setup done. Next: docs/step1-toy-replication.md, step 2 (pick a GPU) and step 3 (smoke test)."
+echo "Setup done. Next: pick a GPU and follow docs/ (step1 = replication, step2 = rank-1 FORGET)."

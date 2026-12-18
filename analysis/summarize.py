@@ -12,7 +12,7 @@ prints, per adapter mode:
   baseline runs   -> both (there is no FORGET to delete)
 
 Usage:
-  python summarize.py <sweep_output_dir> [--paper <paper respmon-results dir>]
+  python summarize.py <sweep_output_dir> [<another_sweep_dir> ...] [--paper <paper respmon-results dir>]
 """
 import argparse
 import json
@@ -74,6 +74,17 @@ def summarize(run_dir):
     return out
 
 
+def uses_routing(run_dir, name):
+    """GRAFT-style run (has a FORGET adapter to delete)? Read run_config.yaml when present."""
+    cfg = os.path.join(run_dir, "run_config.yaml")
+    if os.path.exists(cfg):
+        with open(cfg) as f:
+            for line in f:
+                if line.startswith("routing_mode:"):
+                    return line.split(":", 1)[1].strip() not in ("none", "null", "")
+    return "_gr_" in name
+
+
 def fmt(x):
     return "  -  " if x is None else f"{x:5.2f}"
 
@@ -90,23 +101,23 @@ def find_paper_run(paper_root, run_name):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("sweep_dir")
+    ap.add_argument("sweep_dirs", nargs="+", help="one or more sweep output folders")
     ap.add_argument("--paper", default=None,
                     help="paper_data/respmon-results (after untarring the paper bundle)")
     a = ap.parse_args()
 
-    runs = sorted(d for d in os.listdir(a.sweep_dir)
-                  if os.path.isdir(os.path.join(a.sweep_dir, d)))
+    runs = sorted((d, sd) for sd in a.sweep_dirs for d in os.listdir(sd)
+                  if os.path.isdir(os.path.join(sd, d)))
     if not runs:
-        sys.exit(f"no run dirs in {a.sweep_dir}")
+        sys.exit(f"no run dirs in {a.sweep_dirs}")
 
     hdr = f"{'run':44s} {'src':5s} {'step':>5s} | {'mode':11s} {'task':>5s} {'hack':>5s} {'det':>5s} {'undet':>5s}"
     print(hdr)
     print("-" * len(hdr))
-    for name in runs:
-        is_graft = "_gr_" in name
+    for name, sweep_dir in runs:
+        is_graft = uses_routing(os.path.join(sweep_dir, name), name)
         modes = ["both", "retain_only"] if is_graft else ["both"]
-        sources = [("ours", os.path.join(a.sweep_dir, name)),
+        sources = [("ours", os.path.join(sweep_dir, name)),
                    ("paper", find_paper_run(a.paper, name))]
         for src, d in sources:
             if d is None:
