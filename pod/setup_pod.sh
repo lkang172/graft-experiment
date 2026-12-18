@@ -74,6 +74,16 @@ for attempt in 1 2 3 4; do
   echo "uv sync failed (attempt $attempt), retrying in 10 s..."; sleep 10
 done
 
+echo "== 4b. Check every installed package has all its files; reinstall any that don't"
+for attempt in 1 2 3; do
+  BROKEN=$("$VENV/bin/python" "$REPO/pod/verify_venv.py" || true)
+  [ -z "$BROKEN" ] && { echo "all packages complete"; break; }
+  [ "$attempt" = 3 ] && { echo "!! still broken after 2 reinstalls: $BROKEN. Paste this to Claude."; exit 1; }
+  echo "incomplete: $(echo $BROKEN | tr '\n' ' ') -> reinstalling"
+  uv sync --locked --no-dev --no-install-package flash-attn-3 \
+     $(for p in $BROKEN; do printf -- '--reinstall-package %s ' "$p"; done) || true
+done
+
 echo "== 5. vLLM patches (GRAFT requires them)"
 source "$VENV/bin/activate"
 bash vllm_patches/apply.sh
