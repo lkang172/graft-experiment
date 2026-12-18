@@ -25,6 +25,8 @@ if [ "${1:-}" = "--venv-on-work" ]; then
   VENV="$HOME/work/venvs/$USER/graft"
   export UV_CACHE_DIR="$HOME/work/.uv-cache/$USER"   # same disk as the venv, so uv hardlinks
   export UV_PYTHON_INSTALL_DIR="$HOME/work/.uv-python/$USER"  # survives pod restarts
+  # ~/work is a network filesystem; many parallel writes can hit "Stale file handle".
+  export UV_CONCURRENT_INSTALLS=2
 fi
 GRAFT_COMMIT=6da923dc462342cc55347d8a84c23f5407da4096   # GRAFT main as of 2026-11-04
 export UV_PROJECT_ENVIRONMENT="$VENV"
@@ -64,7 +66,13 @@ mkdir -p "$(dirname "$VENV")"
 df -h "$(dirname "$VENV")" | tail -1
 cd "$EXT/GRAFT/rl"
 [ -x "$VENV/bin/python" ] || uv venv "$VENV" --python "$(cat .python-version)"
-uv sync --locked --no-dev --no-install-package flash-attn-3   # skip tests/tooling extras and FlashAttention-3 (vLLM bundles its own; training uses FA2)
+# skip tests/tooling extras and FlashAttention-3 (vLLM bundles its own; training uses FA2).
+# Retried because the network filesystem under ~/work sometimes drops a write; uv resumes.
+for attempt in 1 2 3 4; do
+  if uv sync --locked --no-dev --no-install-package flash-attn-3; then break; fi
+  [ "$attempt" = 4 ] && { echo "!! uv sync failed 4 times. Paste the error to Claude."; exit 1; }
+  echo "uv sync failed (attempt $attempt), retrying in 10 s..."; sleep 10
+done
 
 echo "== 5. vLLM patches (GRAFT requires them)"
 source "$VENV/bin/activate"
