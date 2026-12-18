@@ -11,7 +11,14 @@ export CUDA_VISIBLE_DEVICES="$1"                         # pod rule: ONE GPU
 export REPO="$HOME/work/graft-experiment"
 export GRAFT_DIR="$REPO/external/GRAFT"
 export RH_REPO_PATH="$REPO/external/rl-rewardhacking"  # Wong et al. coding env + graders
-export VENV="/opt/venvs/$USER/graft"                     # pod rule: venvs live here
+# venv: /opt/venvs (pod default) or ~/work/venvs (setup_pod.sh --venv-on-work)
+if [ -x "$HOME/work/venvs/$USER/graft/bin/python" ]; then
+  export VENV="$HOME/work/venvs/$USER/graft"
+  export UV_CACHE_DIR="$HOME/work/.uv-cache/$USER"
+  export UV_PYTHON_INSTALL_DIR="$HOME/work/.uv-python/$USER"
+else
+  export VENV="/opt/venvs/$USER/graft"
+fi
 export UV_PROJECT_ENVIRONMENT="$VENV"
 export PATH="$HOME/.local/bin:$PATH"
 
@@ -25,6 +32,6 @@ export WANDB_MODE=disabled                               # flip on later if you 
 if [ -f "$VENV/bin/activate" ]; then
   source "$VENV/bin/activate"
 else
-  echo "[env.sh] no venv at $VENV yet: run  bash $REPO/pod/setup_pod.sh"
+  echo "[env.sh] no venv at $VENV yet: run  bash $REPO/pod/setup_pod.sh  (or with --venv-on-work)"
 fi
 echo "[env.sh] GPU=$CUDA_VISIBLE_DEVICES  python=$(command -v python)"

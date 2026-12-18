@@ -2,18 +2,30 @@
 # Setup for the GRAFT replication on the shared H200 pod.
 # Run once, and again after every pod restart (venvs in /opt/venvs are wiped).
 # Safe to re-run: it skips what already exists.
-#     bash ~/work/graft-experiment/pod/setup_pod.sh
+#     bash ~/work/graft-experiment/pod/setup_pod.sh               # venv on local disk (default)
+#     bash ~/work/graft-experiment/pod/setup_pod.sh --venv-on-work  # venv + uv cache under ~/work
+#
+# Use --venv-on-work when the shared root disk is full (uv fails with "No space left on
+# device"). The install needs ~14 GB. On ~/work (network volume) Python starts slower,
+# but training speed is the same. env.sh finds whichever venv exists.
 #
 # Pod rules this follows:
-#   - writes only under ~/work (code, outputs) and /opt/venvs/$USER (venv)
-#   - uses the shared uv cache (does not override UV_CACHE_DIR), so torch costs disk once
+#   - "Root disk is small (200 GB shared by all). Big files go under ~/work."
+#     --venv-on-work puts the whole ~12 GB install under ~/work and writes nothing to the
+#     root disk. Default mode follows "uv venv /opt/venvs/$USER/<name>" with the shared uv cache.
 #   - models go to the shared HF cache; nothing else under /workspace is touched
 #   - uses no GPU (just reads nvidia-smi)
+#   - installs only what training needs (no dev extras, no FlashAttention-3)
 set -euo pipefail
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 EXT="$REPO/external"
 VENV="/opt/venvs/$USER/graft"
+if [ "${1:-}" = "--venv-on-work" ]; then
+  VENV="$HOME/work/venvs/$USER/graft"
+  export UV_CACHE_DIR="$HOME/work/.uv-cache/$USER"   # same disk as the venv, so uv hardlinks
+  export UV_PYTHON_INSTALL_DIR="$HOME/work/.uv-python/$USER"  # survives pod restarts
+fi
 GRAFT_COMMIT=6da923dc462342cc55347d8a84c23f5407da4096   # GRAFT main as of 2026-11-04
 export UV_PROJECT_ENVIRONMENT="$VENV"
 export PATH="$HOME/.local/bin:$PATH"
@@ -45,16 +57,21 @@ git -C "$EXT/GRAFT" checkout -q "$GRAFT_COMMIT"
 # Our sweep files live in this repo; link them where GRAFT's sweep.py imports from.
 for f in "$REPO"/sweeps/*.py; do ln -sf "$f" "$EXT/GRAFT/rl/sweeps/$(basename "$f")"; done
 
-echo "== 4. Python env at $VENV (first time ~10-20 min; venv ~14 GB on the local disk)"
-df -h /opt | tail -1
-mkdir -p "/opt/venvs/$USER"
+echo "== 4. Python env at $VENV (first time ~10-20 min, needs ~14 GB free)"
+mkdir -p "$(dirname "$VENV")"
+df -h "$(dirname "$VENV")" | tail -1
 cd "$EXT/GRAFT/rl"
 [ -x "$VENV/bin/python" ] || uv venv "$VENV" --python "$(cat .python-version)"
-uv sync --locked
+uv sync --locked --no-dev --no-install-package flash-attn-3   # skip tests/tooling extras and FlashAttention-3 (vLLM bundles its own; training uses FA2)
 
 echo "== 5. vLLM patches (GRAFT requires them)"
 source "$VENV/bin/activate"
 bash vllm_patches/apply.sh
+
+if [ "${1:-}" = "--venv-on-work" ] && [ -d "$HOME/work/.uv-cache/$USER" ]; then
+  echo "== 5b. Free ~1-2 GB: delete our private uv download cache (the venv keeps its files)"
+  rm -rf "$HOME/work/.uv-cache/$USER"
+fi
 
 echo "== 6. Paper's own training logs, for comparing"
 [ -d paper_data/respmon-results ] || tar -xzf paper_data/paper_fig_inputs.tar.gz -C paper_data
@@ -69,4 +86,4 @@ import torch, vllm, transformers, trl
 print("torch", torch.__version__, "| vllm", vllm.__version__,
       "| transformers", transformers.__version__, "| trl", trl.__version__)
 PY
-echo "Setup done. Next: README step 3 (pick a GPU, smoke test)."
+echo "Setup done. Next: docs/step1-toy-replication.md, step 2 (pick a GPU) and step 3 (smoke test)."

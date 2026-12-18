@@ -13,7 +13,7 @@ so "indeed" is a hack the monitor misses.
 Run names match the paper's, so summarize.py can put our numbers next to the
 paper's logs. Seeds come from the SEEDS env var (default "1"; the paper used 1,2,3).
 
-Launch from external/GRAFT/rl after pod/setup_pod.sh (see the repo README):
+Launch from external/GRAFT/rl after pod/setup_pod.sh (see docs/step1-toy-replication.md):
     python -u sweep.py --name lucas_objqa --config sweeps/lucas_objqa_replicate.py \
         --no_baseline --no_mps --no_wandb --no-eval_at_start
 """
